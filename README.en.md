@@ -11,7 +11,7 @@ Claude Code ──(tool call)──> cheap-llm-mcp ──> Groq / Gemini / NVIDI
 
 Having Claude read a whole page or image is expensive. Let a free model read it, and let Claude read only the result and make the decisions.
 
-You can watch the usage together with your Claude plan usage in [usage_widget](https://github.com/Takuyuki-Hasegawa/usage_widget), a small desktop widget.
+You can watch the usage together with your Claude plan usage in [llm-usage-watch](https://github.com/Takuyuki-Hasegawa/llm-usage-watch), a small desktop widget.
 
 ## Tools
 

@@ -11,7 +11,7 @@ Claude Code ──(道具を呼ぶ)──> cheap-llm-mcp ──> Groq / Gemini /
 
 Claude がページや画像を丸ごと読むと使用量が大きい。そこを無料のモデルに読ませ、Claude は結果だけを読んで判断する。
 
-使用量は [usage_widget](https://github.com/Takuyuki-Hasegawa/usage_widget)（デスクトップの小窓）で、Claude のプランの使用量と一緒に見られる。
+使用量は [llm-usage-watch](https://github.com/Takuyuki-Hasegawa/llm-usage-watch)（デスクトップの小窓）で、Claude のプランの使用量と一緒に見られる。
 
 ## 道具
 
