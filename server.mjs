@@ -3,12 +3,13 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { readFile, appendFile, stat } from 'node:fs/promises';
+import { readFile, appendFile, stat, writeFile, mkdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, extname } from 'node:path';
+import { createHash } from 'node:crypto';
 
 const here = dirname(fileURLToPath(import.meta.url));
 if (existsSync(join(here, '.env'))) process.loadEnvFile(join(here, '.env'));
@@ -45,7 +46,15 @@ const ORDER = {
   vision: ['gemini', 'nvidia'],
 };
 
+// 1回ごとの記録（usage.jsonl）。デスクトップの小窓（llm-usage-watch）が読む。
+// t：時刻、tool：どの道具か、provider・model、ok：成功したか、ms：かかった時間、err：失敗の理由（短く）
 const log = (o) => appendFile(join(here, 'usage.jsonl'), JSON.stringify({ t: new Date().toISOString(), ...o }) + '\n').catch(() => {});
+
+// 1つのモデルを待つ長さ。止まったまま2分待つより、早めに次のモデルへ回す
+const ATTEMPT_MS = Number(process.env.CHEAP_LLM_ATTEMPT_MS || 40000);
+// 最近失敗したモデルは、しばらく後回しにする（503 が続くことがあるため）
+const COOL_MS = 3 * 60 * 1000;
+const recentFail = new Map(); // "provider/model" → 失敗した時刻
 
 async function chat(name, model, messages, maxTokens) {
   const p = PROVIDERS[name];
@@ -54,7 +63,7 @@ async function chat(name, model, messages, maxTokens) {
     method: 'POST',
     headers: { Authorization: `Bearer ${p.key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ model, messages, max_tokens: maxTokens, temperature: 0.2 }),
-    signal: AbortSignal.timeout(120000),
+    signal: AbortSignal.timeout(ATTEMPT_MS),
   });
   // 残りの回数を教えてくれる API（Groq など）は、その数字も記録する（デスクトップの小窓で見せる）
   const h = (k) => res.headers.get(k);
@@ -69,8 +78,10 @@ async function chat(name, model, messages, maxTokens) {
     : undefined;
   if (!res.ok) {
     const body = (await res.text()).slice(0, 300);
-    log({ provider: name, model, ok: false, status: res.status, limits });
-    throw new Error(`${name} ${res.status}: ${body}`);
+    const e = new Error(`${name} ${res.status}: ${body}`);
+    e.status = res.status;
+    e.limits = limits;
+    throw e;
   }
   const d = await res.json();
   const msg = d.choices?.[0]?.message?.content;
@@ -78,23 +89,32 @@ async function chat(name, model, messages, maxTokens) {
   return { text: msg.replace(/<think>[\s\S]*?<\/think>/g, '').trim(), usage: d.usage, limits };
 }
 
-// 決めた順に試し、だめなら次へ
-async function run(order, build, { provider, model, maxTokens = 1500, kind = 'text' } = {}) {
+// 決めた順に試し、だめなら次へ。最近失敗したモデルは後ろに回す
+async function run(order, build, { provider, model, maxTokens = 1500, kind = 'text', tool = '' } = {}) {
   const names = provider && provider !== 'auto' ? [provider] : order;
-  const errors = [];
+  let tries = [];
   for (const name of names) {
     const p = PROVIDERS[name];
     if (!p.key) continue;
     // モデルは1つでも、控えを並べた配列でもよい
-    for (const m of [model ?? p[kind]].flat().filter(Boolean)) {
-      try {
-        const out = await chat(name, m, build(p), maxTokens);
-        log({ provider: name, model: m, ok: true, usage: out.usage, limits: out.limits });
-        const skipped = errors.length ? `（先に試して失敗：${errors.map((x) => x.replace(/\s+/g, ' ').slice(0, 50)).join(' / ')}）` : '';
-        return `${out.text}\n\n[via ${name} / ${m}]${skipped}`;
-      } catch (e) {
-        errors.push(`${m} ${String(e.message ?? e)}`);
-      }
+    for (const m of [model ?? p[kind]].flat().filter(Boolean)) tries.push([name, m]);
+  }
+  const cooling = ([n, m]) => Date.now() - (recentFail.get(`${n}/${m}`) ?? 0) < COOL_MS;
+  tries = [...tries.filter((x) => !cooling(x)), ...tries.filter(cooling)];
+  const errors = [];
+  for (const [name, m] of tries) {
+    const t0 = Date.now();
+    try {
+      const out = await chat(name, m, build(PROVIDERS[name]), maxTokens);
+      log({ tool, provider: name, model: m, ok: true, ms: Date.now() - t0, usage: out.usage, limits: out.limits });
+      recentFail.delete(`${name}/${m}`);
+      const skipped = errors.length ? `（先に試して失敗：${errors.map((x) => x.replace(/\s+/g, ' ').slice(0, 50)).join(' / ')}）` : '';
+      return `${out.text}\n\n[via ${name} / ${m}、${((Date.now() - t0) / 1000).toFixed(1)}秒]${skipped}`;
+    } catch (e) {
+      const why = e.name === 'TimeoutError' ? `時間切れ（${ATTEMPT_MS / 1000}秒）` : String(e.message ?? e);
+      log({ tool, provider: name, model: m, ok: false, ms: Date.now() - t0, status: e.status, err: why.replace(/\s+/g, ' ').slice(0, 120), limits: e.limits });
+      recentFail.set(`${name}/${m}`, Date.now());
+      errors.push(`${m} ${why}`);
     }
   }
   throw new Error('どの API でも失敗しました:\n' + errors.join('\n'));
@@ -127,7 +147,7 @@ server.registerTool(
         await run(long ? ORDER.long : ORDER.short, (p) => [
           { role: 'system', content: SYSTEM },
           { role: 'user', content: text ? `${task}\n\n---\n${text.slice(0, p.maxChars)}` : task },
-        ], { provider, model, maxTokens: max_tokens }),
+        ], { provider, model, maxTokens: max_tokens, tool: 'ask' }),
       );
     } catch (e) {
       return fail(e);
@@ -149,6 +169,60 @@ function htmlToText(html) {
   return `タイトル: ${title}\n${body}`;
 }
 
+// 取ったページの文字は1日保存して使い回す（同じページに別の質問をするとき、取り直さない）
+const CACHE_DIR = join(here, '.cache');
+const DAY = 24 * 60 * 60 * 1000;
+async function cached(key, make) {
+  const f = join(CACHE_DIR, createHash('sha1').update(key).digest('hex').slice(0, 16) + '.json');
+  try {
+    if (Date.now() - (await stat(f)).mtimeMs < DAY) return JSON.parse(await readFile(f, 'utf8'));
+  } catch {}
+  const v = await make();
+  if (!v.error) await mkdir(CACHE_DIR, { recursive: true }).then(() => writeFile(f, JSON.stringify(v))).catch(() => {});
+  return v;
+}
+
+const UA = { 'User-Agent': 'cheap-llm-mcp/0.1' };
+// Wikipedia は API から本文の文字だけを取る（HTML より短く、読み落としが減る）。
+// ページがなければ、近い名前のページを教える（URL のまちがいで 404 になるのを防ぐ）
+async function wikipediaText(host, title) {
+  const api = `https://${host}/w/api.php?`;
+  const q = new URLSearchParams({ action: 'query', format: 'json', prop: 'extracts', explaintext: '1', redirects: '1', titles: title });
+  const d = await (await fetch(api + q, { headers: UA, signal: AbortSignal.timeout(30000) })).json();
+  const page = Object.values(d.query?.pages ?? {})[0];
+  if (!page || page.missing !== undefined || !page.extract) {
+    const sq = new URLSearchParams({ action: 'query', format: 'json', list: 'search', srsearch: title, srlimit: '5' });
+    const r = await (await fetch(api + sq, { headers: UA, signal: AbortSignal.timeout(30000) })).json();
+    const near = (r.query?.search ?? []).map((x) => x.title);
+    return { error: `Wikipedia に「${title}」のページがありません。近いページ：${near.join('、') || 'なし'}` };
+  }
+  return { text: `タイトル: ${page.title}\n${page.extract}`, from: 'Wikipedia の API から本文だけ' };
+}
+
+async function getPageText(url) {
+  return cached('page:' + url, async () => {
+    const u = new URL(url);
+    if (/\.wikipedia\.org$/.test(u.hostname) && u.pathname.startsWith('/wiki/')) {
+      return wikipediaText(u.hostname, decodeURIComponent(u.pathname.slice(6)).replace(/_/g, ' '));
+    }
+    const res = await fetch(url, { headers: UA, signal: AbortSignal.timeout(30000) });
+    if (!res.ok) return { error: `取得できませんでした: ${res.status}` };
+    const type = res.headers.get('content-type') ?? '';
+    if (!type.includes('html') && !type.includes('text')) return { error: `HTML ではありません: ${type}` };
+    // 日本の古いページは Shift_JIS などが多いので、文字コードを見て読む
+    const buf = Buffer.from(await res.arrayBuffer());
+    const head = buf.subarray(0, 4000).toString('latin1');
+    const charset = type.match(/charset=([\w-]+)/i)?.[1] ?? head.match(/<meta[^>]+charset=["']?([\w-]+)/i)?.[1] ?? 'utf-8';
+    let html;
+    try {
+      html = new TextDecoder(charset.toLowerCase()).decode(buf);
+    } catch {
+      html = buf.toString('utf8');
+    }
+    return { text: htmlToText(html), from: '' };
+  });
+}
+
 server.registerTool(
   'cheap_fetch_summarize',
   {
@@ -163,28 +237,15 @@ server.registerTool(
   },
   async ({ url, question, quote, provider, max_tokens }) => {
     try {
-      const res = await fetch(url, { headers: { 'User-Agent': 'cheap-llm-mcp/0.1' }, signal: AbortSignal.timeout(30000) });
-      if (!res.ok) return fail(`取得できませんでした: ${res.status}`);
-      const type = res.headers.get('content-type') ?? '';
-      if (!type.includes('html') && !type.includes('text')) return fail(`HTML ではありません: ${type}`);
-      // 日本の古いページは Shift_JIS などが多いので、文字コードを見て読む
-      const buf = Buffer.from(await res.arrayBuffer());
-      const head = buf.subarray(0, 4000).toString('latin1');
-      const charset =
-        type.match(/charset=([\w-]+)/i)?.[1] ?? head.match(/<meta[^>]+charset=["']?([\w-]+)/i)?.[1] ?? 'utf-8';
-      let html;
-      try {
-        html = new TextDecoder(charset.toLowerCase()).decode(buf);
-      } catch {
-        html = buf.toString('utf8');
-      }
-      const text = htmlToText(html);
+      const got = await getPageText(url);
+      if (got.error) return fail(got.error);
+      const { text, from } = got;
       const ask = `次のページから「${question}」に答えて。${quote ? '答えのあとに、根拠になる原文をそのまま「」で引用して。' : ''}ページにないことは書かないで。`;
       return ok(
         (await run(ORDER.long, (p) => [
           { role: 'system', content: SYSTEM },
           { role: 'user', content: `${ask}\n\nURL: ${url}\n---\n${text.slice(0, p.maxChars)}` },
-        ], { provider, maxTokens: max_tokens })) + `\n（ページの文字数: ${text.length}）`,
+        ], { provider, maxTokens: max_tokens, tool: 'fetch' })) + `\n（ページの文字数: ${text.length}${from ? `、${from}` : ''}）`,
       );
     } catch (e) {
       return fail(e);
@@ -221,7 +282,7 @@ server.registerTool(
         await run(ORDER.vision, () => [
           { role: 'system', content: SYSTEM },
           { role: 'user', content: [{ type: 'text', text: question }, { type: 'image_url', image_url: { url: dataUrl } }] },
-        ], { provider, maxTokens: max_tokens, kind: 'vision' }),
+        ], { provider, maxTokens: max_tokens, kind: 'vision', tool: 'image' }),
       );
     } catch (e) {
       return fail(e);
@@ -270,7 +331,7 @@ server.registerTool(
         (await run(ORDER.long, (p) => [
           { role: 'system', content: SYSTEM },
           { role: 'user', content: `${ask}\n\nファイル: ${path}\n---\n${text.slice(0, p.maxChars)}` },
-        ], { provider, maxTokens: max_tokens })) + `\n（${(size / 1024).toFixed(0)} KB、${text.length} 文字）`,
+        ], { provider, maxTokens: max_tokens, tool: 'file' })) + `\n（${(size / 1024).toFixed(0)} KB、${text.length} 文字）`,
       );
     } catch (e) {
       return fail(e);
