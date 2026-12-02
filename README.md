@@ -21,6 +21,7 @@ Claude がページや画像を丸ごと読むと使用量が大きい。そこ�
 | `cheap_fetch_summarize` | Web ページを取ってきて、知りたいことだけを、根拠の原文の引用つきで返す。Shift_JIS などの古い日本語のページも読める | Gemini → NVIDIA → Groq |
 | `cheap_image_describe` | 画像（ファイルか URL）に何が写っているかを返す。グラフの崩れの確認にも使える | Gemini → NVIDIA |
 | `cheap_read_file` | PC のファイル（文章・Markdown・PDF・ログ・CSV など）を読ませて、知りたいことだけを引用つきで返す | Gemini → NVIDIA → Groq |
+| `cheap_image_generate` | 文字から画像を1枚作って保存する。GitHub の README のバナーや挿し絵など、雰囲気の絵に。`style` で「暗めの製品広告風」（`product_dark`）・明るい製品写真・イラストを選べる | Cloudflare Workers AI |
 
 - 失敗したら（混雑・回数の上限など）、次の API・モデルに自動で移る
 - 答えの最後に `[via 使った API / モデル]` が付く
@@ -33,6 +34,7 @@ Claude がページや画像を丸ごと読むと使用量が大きい。そこ�
 | Groq | `openai/gpt-oss-120b` | 1日1000回。とても速い。1分あたりのトークンが小さいので、長い文章は渡さない |
 | Gemini | `gemini-3.1-flash-lite`、だめなら `gemini-3.8-flash` | 1日に数百〜千回。長いページ・画像が得意 |
 | NVIDIA | `nvidia/nemotron-3.5-super-vl-120b-a12b` | 1分あたりの回数で決まる（目安40回）。文章も画像も読める |
+| Cloudflare | `@cf/black-forest-labs/flux-1-schnell`（画像を作る） | 1日 1万 Neuron。画像は1日 合計250ステップ（1024×1024 まで）。1枚6ステップなら1日40枚ほど |
 
 モデルは `server.mjs` の `PROVIDERS` で変えられる。使わない API はキーを空にしておけば飛ばされる。
 
@@ -44,6 +46,7 @@ Claude がページや画像を丸ごと読むと使用量が大きい。そこ�
   - Groq：https://console.groq.com/keys
   - Gemini：https://aistudio.google.com/apikey
   - NVIDIA：https://build.nvidia.com
+  - Cloudflare（画像を作るときだけ）：https://dash.cloudflare.com → プロフィール → API トークン → テンプレート「Workers AI」で作る。アカウント ID もいっしょに `.env` に書く
 - PDF を読むときだけ：pdftotext（Git for Windows に入っている。なければ Poppler を入れて `PDFTOTEXT` に場所を書く）
 
 ## インストール
@@ -81,6 +84,7 @@ claude mcp list
 - 「このページから、開業した年を調べて（cheap-llm で）」
 - 「この PDF の結論だけ教えて」
 - 「このグラフ、文字が重なったり切れたりしていない？」
+- 「README のバナーにする、暗めの製品広告風の写真を作って」
 
 Claude に毎回使わせたいときは、`~/.claude/CLAUDE.md` に書いておく。
 
@@ -94,6 +98,7 @@ Claude に毎回使わせたいときは、`~/.claude/CLAUDE.md` に書いてお
 - **無料枠の API は、送った内容が学習に使われることがある。** 個人情報・外に出せない資料・自分の計測データなどは送らない
 - **正しさの判断は任せない。** 無料のモデルは事実や数字をまちがえやすい。ページやファイルの読み取りは、返ってきた引用を元で確かめる
 - 数字の集計・計算は、AI ではなくスクリプトでやる
+- **作った画像は、文字・ロゴ・細かい形が崩れやすい。** 機種名やキャッチコピーは絵に描かせず、あとから重ねる。実在の会社や人物に見える絵は作らない
 
 ## License
 

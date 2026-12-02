@@ -290,6 +290,71 @@ server.registerTool(
   },
 );
 
+// 文字から画像を作る（Cloudflare Workers AI の FLUX.1 schnell。無料枠は1日 1万 Neuron、画像は1日 合計250ステップほど）。
+// GitHub の README のバナー・記事の挿し絵など、雰囲気の絵に使う。細かい構図（ケーブルの形・機種名・文字）は崩れやすいので、
+// 文字や数字は絵に描かせず、あとから重ねる
+const CF_MODEL = '@cf/black-forest-labs/flux-1-schnell';
+const STYLES = {
+  none: '',
+  // 暗めの製品広告・商品写真
+  product_dark:
+    ', dark moody product advertisement photo, studio lighting, soft rim light, deep shadows, glossy reflections on a dark surface, ' +
+    'shallow depth of field, high detail, cinematic, premium tech brand look, no text, no logo, no watermark',
+  // 明るい製品写真
+  product_light:
+    ', clean bright product photo, soft daylight studio, white and light gray background, gentle shadows, high detail, minimal, ' +
+    'premium tech brand look, no text, no logo, no watermark',
+  // フラットなイラスト
+  illustration:
+    ', flat vector illustration, simple shapes, soft gradients, limited color palette, clean composition, no text, no logo',
+};
+
+server.registerTool(
+  'cheap_image_generate',
+  {
+    description:
+      '文字（英語がおすすめ）から画像を1枚作って保存する（Cloudflare Workers AI の FLUX.1 schnell、無料枠）。' +
+      'README のバナーや挿し絵など、雰囲気の絵に使う。文字・ロゴ・細かい機種の形は崩れやすいので描かせず、文字はあとで重ねる。' +
+      `style で仕上がりの方向を選べる（product_dark＝暗めの製品広告風）。${NOTE}`,
+    inputSchema: {
+      prompt: z.string().describe('描いてほしいもの（英語がおすすめ）'),
+      out: z.string().describe('保存先のファイルの絶対パス（.jpg）'),
+      style: z.enum(['none', 'product_dark', 'product_light', 'illustration']).default('none').describe('仕上がりの方向'),
+      steps: z.number().int().min(1).max(8).default(6).describe('多いほどきれいだが無料枠を多く使う（最大8）。同じ指示でも毎回ちがう絵になる'),
+    },
+  },
+  async ({ prompt, out, style, steps }) => {
+    const { CLOUDFLARE_API_TOKEN: token, CLOUDFLARE_ACCOUNT_ID: account } = process.env;
+    if (!token || !account) return fail('.env に CLOUDFLARE_API_TOKEN と CLOUDFLARE_ACCOUNT_ID がありません');
+    const t0 = Date.now();
+    const full = prompt + (STYLES[style] ?? '');
+    try {
+      const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${account}/ai/run/${CF_MODEL}`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: full, steps }), // このモデルは seed を受け付けない
+        signal: AbortSignal.timeout(90000),
+      });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok || !d.result?.image) {
+        const why = `cloudflare ${res.status}: ${JSON.stringify(d.errors ?? d).slice(0, 200)}`;
+        log({ tool: 'image_gen', provider: 'cloudflare', model: CF_MODEL, ok: false, ms: Date.now() - t0, status: res.status, err: why });
+        const hint = res.status === 401 || res.status === 403 ? '\nトークンに Workers AI の権限がない可能性があります（Cloudflare の「Workers AI」テンプレートで作ったトークンを使う）。' : '';
+        return fail(why + hint);
+      }
+      await mkdir(dirname(out), { recursive: true });
+      const buf = Buffer.from(d.result.image, 'base64');
+      await writeFile(out, buf);
+      log({ tool: 'image_gen', provider: 'cloudflare', model: CF_MODEL, ok: true, ms: Date.now() - t0, steps });
+      return ok(`保存しました: ${out}（${(buf.length / 1024).toFixed(0)} KB）\n[via cloudflare / ${CF_MODEL}、${steps}ステップ、${((Date.now() - t0) / 1000).toFixed(1)}秒]`);
+    } catch (e) {
+      const why = e.name === 'TimeoutError' ? '時間切れ（90秒）' : String(e.message ?? e);
+      log({ tool: 'image_gen', provider: 'cloudflare', model: CF_MODEL, ok: false, ms: Date.now() - t0, err: why.slice(0, 120) });
+      return fail(why);
+    }
+  },
+);
+
 // PC のファイル（文章・PDF）を読ませて、知りたいことだけ返す。数字の表の集計はスクリプトでやる（安いモデルは計算をまちがえる）
 // PDF を文字にする pdftotext（Poppler）。環境変数 PDFTOTEXT がなければ、Git for Windows に入っているもの、なければ PATH から探す
 const GIT_PDFTOTEXT = 'C:/Program Files/Git/mingw64/bin/pdftotext.exe';
